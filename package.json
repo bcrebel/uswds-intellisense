@@ -1,0 +1,86 @@
+{
+  "name": "uswds-intellisense",
+  "displayName": "USWDS IntelliSense",
+  "description": "USWDS class and mixin IntelliSense for VS Code",
+  "version": "0.0.1",
+  "publisher": "local",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Other"
+  ],
+  "main": "./out/extension.js",
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "test": "echo \"No tests yet\" && exit 0"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "activationEvents": [
+    "onStartupFinished",
+    "onLanguage:scss",
+    "onLanguage:sass",
+    "onLanguage:css",
+    "onLanguage:html",
+    "onLanguage:javascript",
+    "onLanguage:javascriptreact",
+    "onLanguage:typescriptreact",
+    "onCommand:uswds.showStatus"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "uswds.showStatus",
+        "title": "USWDS IntelliSense: Show Status"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "uswds.showStatus",
+          "when": "true"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "USWDS IntelliSense",
+      "properties": {
+        "uswds.installation.path": {
+          "type": "string",
+          "default": "",
+          "description": "Custom path to USWDS installation"
+        },
+        "uswds.sass.entry": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the user's USWDS Sass entry point"
+        },
+        "uswds.sass.includePaths": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "description": "Additional Sass include paths"
+        }
+      }
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^25.2.0",
+    "@types/vscode": "^1.109.0",
+    "typescript": "^5.7.3"
+  },
+  "dependencies": {
+    "glob": "^13.0.1",
+    "postcss": "^8.5.6",
+    "sass": "^1.97.3",
+    "vscode-languageclient": "^9.0.1",
+    "vscode-languageserver": "^9.0.1",
+    "vscode-languageserver-textdocument": "^1.0.12"
+  }
+}
