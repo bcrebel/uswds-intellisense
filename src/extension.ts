@@ -17,8 +17,10 @@ interface StatusResponse {
   userEntry: string | null;
   classCount: number;
   mixinCount: number;
+  tokenCount: number;
   workspaceRoot?: string | null;
   classError?: string | null;
+  tokenError?: string | null;
   settings?: {
     installationPath?: string | null;
     sassEntry?: string | null;
@@ -85,7 +87,7 @@ export function activate(context: vscode.ExtensionContext) {
           const status = await client?.sendRequest<StatusResponse>('uswds/status');
           if (status) {
           output.appendLine(
-            `Status: found=${status.found} classes=${status.classCount} mixins=${status.mixinCount}`
+            `Status: found=${status.found} classes=${status.classCount} mixins=${status.mixinCount} tokens=${status.tokenCount}`
           );
           if (status.workspaceRoot) {
             output.appendLine(`Workspace: ${status.workspaceRoot}`);
@@ -99,6 +101,9 @@ export function activate(context: vscode.ExtensionContext) {
           }
           if (status.classError) {
             output.appendLine(`Class error: ${status.classError}`);
+          }
+          if (status.tokenError) {
+            output.appendLine(`Token error: ${status.tokenError}`);
           }
           } else {
             output.appendLine('Status: no response');
@@ -171,7 +176,8 @@ export function activate(context: vscode.ExtensionContext) {
         status.version ? `Version: ${status.version}` : null,
         status.userEntry ? `User entry: ${status.userEntry}` : 'User entry: (none)',
         `Classes: ${status.classCount}`,
-        `Mixins: ${status.mixinCount}`
+        `Mixins: ${status.mixinCount}`,
+        `Tokens: ${status.tokenCount}`
       ].filter(Boolean);
 
       vscode.window.showInformationMessage(lines.join(' | '));

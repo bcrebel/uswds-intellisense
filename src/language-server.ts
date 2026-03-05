@@ -8,13 +8,18 @@ import {
   InitializeResult,
   MarkupKind,
   SignatureHelp,
-  TextDocumentPositionParams
+  TextDocumentPositionParams,
+  ColorInformation,
+  Color,
+  ColorPresentation,
+  ColorPresentationParams
 } from 'vscode-languageserver/node';
 import { TextDocument } from 'vscode-languageserver-textdocument';
 import * as path from 'path';
 import { USWDSProjectDetector, UserSettings, USWDSInfo } from './project-detector';
-import { extractClasses, ClassInfo } from './class-extractor';
+import { extractAll, ClassInfo } from './class-extractor';
 import { extractMixins, MixinInfo } from './mixin-extractor';
+import { TokenInfo } from './token-extractor';
 
 interface ClientSettings {
   installationPath?: string;
@@ -28,12 +33,15 @@ const documents: TextDocuments<TextDocument> = new TextDocuments(TextDocument);
 let workspaceRoot: string | null = null;
 let classCache = new Map<string, ClassInfo>();
 let mixinCache = new Map<string, MixinInfo>();
+let tokenCache = new Map<string, TokenInfo>();
 let classKeys: string[] = [];
 let mixinKeys: string[] = [];
+let tokenKeys: string[] = [];
 let clientSettings: ClientSettings = {};
 let refreshTimer: NodeJS.Timeout | null = null;
 let lastDetection: USWDSInfo | null = null;
 let lastClassError: string | null = null;
+let lastTokenError: string | null = null;
 
 function scheduleRefresh() {
   if (refreshTimer) {
@@ -61,32 +69,50 @@ async function refreshCaches() {
     lastClassError = null;
     classCache = new Map();
     mixinCache = new Map();
+    tokenCache = new Map();
     classKeys = [];
     mixinKeys = [];
+    tokenKeys = [];
     return;
   }
 
   lastDetection = detection;
   lastClassError = null;
+  lastTokenError = null;
+
+  // Extract classes AND tokens in a single Sass compilation pass
   try {
-    classCache = extractClasses({
+    const result = extractAll({
       entryPoint: detection.userSassEntry || null,
       uswdsPath: detection.path,
       includePaths: clientSettings.sassIncludePaths || [],
       workspaceRoot
     });
+    classCache = result.classes;
+    tokenCache = result.tokenResult.tokens;
+
+    if (result.tokenResult.error) {
+      lastTokenError = result.tokenResult.error;
+      connection.console.warn(`Token extraction: ${result.tokenResult.error}`);
+    }
+    connection.console.info(
+      `Token scan: ${result.tokenResult.varsFound} vars found in ${result.tokenResult.filesScanned.length} files, ${result.tokenResult.tokens.size} resolved`
+    );
   } catch (err) {
     lastClassError = String(err);
-    connection.console.error(`Class extraction failed: ${lastClassError}`);
+    connection.console.error(`Extraction failed: ${lastClassError}`);
     classCache = new Map();
+    tokenCache = new Map();
   }
 
   mixinCache = extractMixins(detection.path);
+
   classKeys = Array.from(classCache.keys()).sort();
   mixinKeys = Array.from(mixinCache.keys()).sort();
+  tokenKeys = Array.from(tokenCache.keys()).sort();
 
   connection.console.info(
-    `Cache sizes: classes=${classKeys.length} mixins=${mixinKeys.length}`
+    `Cache sizes: classes=${classKeys.length} mixins=${mixinKeys.length} tokens=${tokenKeys.length}`
   );
 }
 
@@ -105,9 +131,11 @@ connection.onInitialize((params: InitializeParams): InitializeResult => {
   return {
     capabilities: {
       completionProvider: {
-        triggerCharacters: ['"', "'", ' ', '-', '@']
+        triggerCharacters: ['"', "'", ' ', '-', '@'],
+        resolveProvider: true
       },
       hoverProvider: true,
+      colorProvider: true,
       signatureHelpProvider: {
         triggerCharacters: ['(', ',']
       }
@@ -134,8 +162,10 @@ connection.onRequest('uswds/status', () => {
     userEntry: lastDetection?.userSassEntry || null,
     classCount: classKeys.length,
     mixinCount: mixinKeys.length,
+    tokenCount: tokenKeys.length,
     workspaceRoot,
     classError: lastClassError,
+    tokenError: lastTokenError,
     settings: {
       installationPath: clientSettings.installationPath || null,
       sassEntry: entry,
@@ -155,11 +185,22 @@ connection.onCompletion((params: TextDocumentPositionParams): CompletionItem[] =
     return classKeys
       .filter(name => name.startsWith(prefix))
       .slice(0, 200)
-      .map(name => ({
-        label: name,
-        kind: CompletionItemKind.Value,
-        detail: classCache.get(name)?.css
-      }));
+      .map(name => {
+        const info = classCache.get(name);
+        if (info?.color) {
+          return {
+            label: name,
+            kind: CompletionItemKind.Color,
+            detail: info.css,
+            documentation: info.color
+          };
+        }
+        return {
+          label: name,
+          kind: CompletionItemKind.Constant,
+          detail: info?.css
+        };
+      });
   }
 
   if (isMixinIncludeContext(line)) {
@@ -182,6 +223,26 @@ connection.onHover((params: TextDocumentPositionParams) => {
 
   const word = getWordAtPosition(doc, params.position.line, params.position.character);
   if (!word) return null;
+
+  // Check for Sass variable hover ($theme-* tokens) in SCSS/Sass files
+  const uri = params.textDocument.uri;
+  if (uri.endsWith('.scss') || uri.endsWith('.sass')) {
+    const varWord = getVariableAtPosition(doc, params.position.line, params.position.character);
+    if (varWord) {
+      const token = tokenCache.get(varWord);
+      if (token) {
+        const display = token.color
+          ? `\`\`\`css\ncolor: ${token.color};\n\`\`\``
+          : `\`${token.value}\``;
+        return {
+          contents: {
+            kind: MarkupKind.Markdown,
+            value: `**$${varWord}**\n\n${display}`
+          }
+        };
+      }
+    }
+  }
 
   if (classCache.has(word)) {
     const css = classCache.get(word)?.css || '';
@@ -229,6 +290,58 @@ connection.onSignatureHelp((params: TextDocumentPositionParams): SignatureHelp |
   };
 });
 
+connection.onDocumentColor((params): ColorInformation[] => {
+  const doc = documents.get(params.textDocument.uri);
+  if (!doc) return [];
+  if (tokenKeys.length === 0) return [];
+
+  const uri = params.textDocument.uri;
+  if (!uri.endsWith('.scss') && !uri.endsWith('.sass')) return [];
+
+  const colors: ColorInformation[] = [];
+  const text = doc.getText();
+  const varRegex = /\$theme-[a-zA-Z0-9_-]+/g;
+  let match: RegExpExecArray | null;
+
+  while ((match = varRegex.exec(text)) !== null) {
+    const varName = match[0].slice(1);
+    const token = tokenCache.get(varName);
+    if (!token?.color) continue;
+
+    const color = parseColorToRGBA(token.color);
+    if (!color) continue;
+
+    const startPos = doc.positionAt(match.index);
+    const endPos = doc.positionAt(match.index + match[0].length);
+
+    // Skip if this is a declaration whose value already has a literal color
+    // (VS Code natively shows a square for hex values, avoid duplicates)
+    const lineText = doc.getText({
+      start: { line: startPos.line, character: 0 },
+      end: { line: startPos.line, character: Number.MAX_SAFE_INTEGER }
+    });
+    const colonIdx = lineText.indexOf(':', match.index - doc.offsetAt({ line: startPos.line, character: 0 }));
+    if (colonIdx !== -1) {
+      const valueText = lineText.slice(colonIdx + 1);
+      if (/#(?:[0-9a-fA-F]{3,4}){1,2}\b/.test(valueText) ||
+          /\b(rgba?|hsla?)\(/.test(valueText)) {
+        continue;
+      }
+    }
+
+    colors.push({
+      range: { start: startPos, end: endPos },
+      color
+    });
+  }
+
+  return colors;
+});
+
+connection.onColorPresentation((_params: ColorPresentationParams): ColorPresentation[] => {
+  return [];
+});
+
 documents.listen(connection);
 connection.listen();
 
@@ -272,6 +385,28 @@ function formatMixinSignature(mixin?: MixinInfo): string {
   return `${mixin.name}(${params})`;
 }
 
+/**
+ * Get a Sass variable name at the cursor position (without the $ prefix).
+ * Returns null if the cursor isn't on a $variable.
+ */
+function getVariableAtPosition(doc: TextDocument, line: number, character: number): string | null {
+  const lineText = doc.getText({
+    start: { line, character: 0 },
+    end: { line, character: Number.MAX_SAFE_INTEGER }
+  });
+
+  // Walk backwards from cursor to find $
+  const left = lineText.slice(0, character);
+  const right = lineText.slice(character);
+
+  const leftMatch = left.match(/\$([a-zA-Z0-9_-]*)$/);
+  if (!leftMatch) return null;
+
+  const rightMatch = right.match(/^([a-zA-Z0-9_-]*)/);
+  const varName = `${leftMatch[1]}${rightMatch ? rightMatch[1] : ''}`;
+  return varName || null;
+}
+
 function getWordAtPosition(doc: TextDocument, line: number, character: number): string | null {
   const lineText = doc.getText({
     start: { line, character: 0 },
@@ -284,6 +419,48 @@ function getWordAtPosition(doc: TextDocument, line: number, character: number): 
   const rightMatch = right.match(/^[a-zA-Z0-9_-]+/);
   const word = `${leftMatch ? leftMatch[0] : ''}${rightMatch ? rightMatch[0] : ''}`;
   return word || null;
+}
+
+function parseColorToRGBA(color: string): Color | null {
+  const hex = color.match(/^#([0-9a-fA-F]{3,8})$/);
+  if (hex) {
+    const h = hex[1];
+    let r: number, g: number, b: number, a = 1;
+    if (h.length === 3) {
+      r = parseInt(h[0] + h[0], 16) / 255;
+      g = parseInt(h[1] + h[1], 16) / 255;
+      b = parseInt(h[2] + h[2], 16) / 255;
+    } else if (h.length === 4) {
+      r = parseInt(h[0] + h[0], 16) / 255;
+      g = parseInt(h[1] + h[1], 16) / 255;
+      b = parseInt(h[2] + h[2], 16) / 255;
+      a = parseInt(h[3] + h[3], 16) / 255;
+    } else if (h.length === 6) {
+      r = parseInt(h.slice(0, 2), 16) / 255;
+      g = parseInt(h.slice(2, 4), 16) / 255;
+      b = parseInt(h.slice(4, 6), 16) / 255;
+    } else if (h.length === 8) {
+      r = parseInt(h.slice(0, 2), 16) / 255;
+      g = parseInt(h.slice(2, 4), 16) / 255;
+      b = parseInt(h.slice(4, 6), 16) / 255;
+      a = parseInt(h.slice(6, 8), 16) / 255;
+    } else {
+      return null;
+    }
+    return { red: r, green: g, blue: b, alpha: a };
+  }
+
+  const rgbMatch = color.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)/);
+  if (rgbMatch) {
+    return {
+      red: parseInt(rgbMatch[1]) / 255,
+      green: parseInt(rgbMatch[2]) / 255,
+      blue: parseInt(rgbMatch[3]) / 255,
+      alpha: rgbMatch[4] ? parseFloat(rgbMatch[4]) : 1
+    };
+  }
+
+  return null;
 }
 
 function uriToPath(uri: string): string {

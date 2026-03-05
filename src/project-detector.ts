@@ -192,73 +192,36 @@ export class USWDSProjectDetector {
   }
 
   private async findUserSassEntry(): Promise<string | null> {
-    const extensions = ['.scss', '.sass'];
-    const searchDirs = [
-      path.join(this.workspacePath, 'src'),
-      path.join(this.workspacePath, 'styles'),
-      path.join(this.workspacePath, 'assets'),
-      path.join(this.workspacePath, 'scss'),
-      this.workspacePath
+    const importPatterns = [
+      /@import\s+["']uswds["']/,
+      /@use\s+["']uswds["']/,
+      /@forward\s+["']uswds["']/,
+      /@import\s+["']@uswds\/uswds["']/,
+      /@use\s+["']@uswds\/uswds["']/,
+      /@use\s+["'](?:\.{1,2}\/|@\/).*uswds-theme["']/,
+      /@forward\s+["'](?:\.{1,2}\/|@\/).*uswds-packages["']/
     ];
 
-    for (const dir of searchDirs) {
-      if (!fs.existsSync(dir)) continue;
-      const files = this.walkDirectory(dir, extensions);
-      for (const file of files) {
-        try {
-          const content = fs.readFileSync(file, 'utf-8');
-          const importPatterns = [
-            /@import\s+["']uswds["']/,
-            /@use\s+["']uswds["']/,
-            /@forward\s+["']uswds["']/,
-            /@import\s+["']@uswds\/uswds["']/,
-            /@use\s+["']@uswds\/uswds["']/,
-            /@use\s+["'](?:\.{1,2}\/|@\/).*uswds-theme["']/,
-            /@forward\s+["'](?:\.{1,2}\/|@\/).*uswds-packages["']/
-          ];
+    // Use glob to find all scss/sass files, respecting monorepo depth
+    const sassFiles = globSync('**/*.{scss,sass}', {
+      cwd: this.workspacePath,
+      ignore: ['**/node_modules/**', '**/dist/**', '**/build/**', '**/.git/**', '**/coverage/**', '**/out/**'],
+      nodir: true
+    });
 
-          if (importPatterns.some(pattern => pattern.test(content))) {
-            return file;
-          }
-        } catch {
-          continue;
+    for (const relPath of sassFiles) {
+      const fullPath = path.join(this.workspacePath, relPath);
+      try {
+        const content = fs.readFileSync(fullPath, 'utf-8');
+        if (importPatterns.some(pattern => pattern.test(content))) {
+          return fullPath;
         }
+      } catch {
+        continue;
       }
     }
 
     return null;
-  }
-
-  private walkDirectory(dir: string, extensions: string[], maxDepth = 3, currentDepth = 0): string[] {
-    if (currentDepth > maxDepth) return [];
-    let results: string[] = [];
-
-    try {
-      const entries = fs.readdirSync(dir, { withFileTypes: true });
-      for (const entry of entries) {
-        const fullPath = path.join(dir, entry.name);
-        if (
-          entry.name === 'node_modules' ||
-          entry.name === '.git' ||
-          entry.name === 'dist' ||
-          entry.name.startsWith('.')
-        ) {
-          continue;
-        }
-
-        if (entry.isDirectory()) {
-          results = results.concat(
-            this.walkDirectory(fullPath, extensions, maxDepth, currentDepth + 1)
-          );
-        } else if (extensions.some(ext => entry.name.endsWith(ext))) {
-          results.push(fullPath);
-        }
-      }
-    } catch {
-      return results;
-    }
-
-    return results;
   }
 
   private resolveEntryPath(entryPath: string): string | null {
