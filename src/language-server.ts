@@ -16,10 +16,28 @@ import {
 } from 'vscode-languageserver/node';
 import { TextDocument } from 'vscode-languageserver-textdocument';
 import * as path from 'path';
+import * as fs from 'fs';
 import { USWDSProjectDetector, UserSettings, USWDSInfo } from './project-detector';
 import { extractAll, ClassInfo } from './class-extractor';
 import { extractMixins, MixinInfo } from './mixin-extractor';
 import { TokenInfo } from './token-extractor';
+import { collectNodeModulesPaths } from './sass-compiler';
+
+function pathExists(p: string): boolean {
+  try {
+    return fs.existsSync(p);
+  } catch {
+    return false;
+  }
+}
+
+function realpathSafe(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return '(unresolved)';
+  }
+}
 
 interface ClientSettings {
   installationPath?: string;
@@ -55,9 +73,23 @@ function scheduleRefresh() {
 }
 
 async function refreshCaches() {
-  if (!workspaceRoot) return;
+  if (!workspaceRoot) {
+    connection.console.warn('[refreshCaches] skipped: workspaceRoot is null');
+    return;
+  }
 
-  const detector = new USWDSProjectDetector(workspaceRoot);
+  connection.console.info(
+    `[refreshCaches] workspaceRoot=${workspaceRoot} ` +
+      `sassEntry=${clientSettings.sassEntry || '(none)'} ` +
+      `installationPath=${clientSettings.installationPath || '(none)'} ` +
+      `sassIncludePaths=${(clientSettings.sassIncludePaths || []).length}`
+  );
+
+  const detector = new USWDSProjectDetector(workspaceRoot, {
+    info: msg => connection.console.info(msg),
+    warn: msg => connection.console.warn(msg),
+    error: msg => connection.console.error(msg)
+  });
   const detection = await detector.detect({
     entryPoint: clientSettings.sassEntry || null,
     customPath: clientSettings.installationPath || null,
@@ -79,6 +111,37 @@ async function refreshCaches() {
   lastDetection = detection;
   lastClassError = null;
   lastTokenError = null;
+
+  if (detection.userSassEntry) {
+    const nmChain = collectNodeModulesPaths(
+      path.dirname(detection.userSassEntry),
+      workspaceRoot
+    );
+    connection.console.info(
+      `[refreshCaches] node_modules chain for entry: ${nmChain.join(', ')}`
+    );
+    connection.console.info(
+      `[refreshCaches] uswdsPath=${detection.path} (resolves real path=${realpathSafe(detection.path)})`
+    );
+    const probeIndex = path.join(detection.path, 'packages', 'uswds-core', '_index.scss');
+    connection.console.info(
+      `[refreshCaches] probe ${probeIndex} exists=${pathExists(probeIndex)}`
+    );
+
+    // Probe known monorepo packages so we can see at a glance whether the
+    // workspace-local node_modules scan picked them up.
+    for (const nm of nmChain) {
+      const mayflower = path.join(nm, '@massds', 'mayflower-assets', 'scss');
+      if (pathExists(mayflower)) {
+        connection.console.info(
+          `[refreshCaches] probe mayflower scss=${mayflower} exists=true (realpath=${realpathSafe(
+            mayflower
+          )})`
+        );
+        break;
+      }
+    }
+  }
 
   // Extract classes AND tokens in a single Sass compilation pass
   try {
@@ -123,6 +186,16 @@ connection.onInitialize((params: InitializeParams): InitializeResult => {
     workspaceRoot = params.rootPath || (params.rootUri ? uriToPath(params.rootUri) : null);
   }
   clientSettings = (params.initializationOptions || {}) as ClientSettings;
+
+  connection.console.info(
+    `[onInitialize] workspaceFolders=${
+      params.workspaceFolders
+        ? params.workspaceFolders.map(f => f.uri).join(', ')
+        : '(none)'
+    } rootUri=${params.rootUri || '(none)'} rootPath=${params.rootPath || '(none)'}`
+  );
+  connection.console.info(`[onInitialize] resolved workspaceRoot=${workspaceRoot}`);
+  connection.console.info(`[onInitialize] process.cwd=${process.cwd()}`);
 
   refreshCaches().catch(err => {
     connection.console.error(`Failed to initialize caches: ${err}`);
@@ -215,6 +288,10 @@ connection.onCompletion((params: TextDocumentPositionParams): CompletionItem[] =
   }
 
   return [];
+});
+
+connection.onCompletionResolve((item: CompletionItem): CompletionItem => {
+  return item;
 });
 
 connection.onHover((params: TextDocumentPositionParams) => {

@@ -8,6 +8,18 @@ export interface UserSettings {
   customSassPaths?: string[];
 }
 
+export interface DetectorLogger {
+  info: (message: string) => void;
+  warn: (message: string) => void;
+  error: (message: string) => void;
+}
+
+const noopLogger: DetectorLogger = {
+  info: () => undefined,
+  warn: () => undefined,
+  error: () => undefined
+};
+
 export interface USWDSInfo {
   path: string;
   version: string;
@@ -27,20 +39,36 @@ export interface USWDSInfo {
 
 export class USWDSProjectDetector {
   private workspacePath: string;
+  private logger: DetectorLogger;
 
-  constructor(workspacePath: string) {
+  constructor(workspacePath: string, logger: DetectorLogger = noopLogger) {
     this.workspacePath = workspacePath;
+    this.logger = logger;
   }
 
   async detect(settings: UserSettings = {}): Promise<USWDSInfo | null> {
+    this.logger.info(`[detect] workspacePath=${this.workspacePath}`);
+    this.logger.info(`[detect] process.cwd=${process.cwd()}`);
+
     const mergedSettings = this.mergeUserSettings(settings);
+    this.logger.info(
+      `[detect] mergedSettings entryPoint=${mergedSettings.entryPoint || '(none)'} ` +
+        `customPath=${mergedSettings.customPath || '(none)'} ` +
+        `customSassPaths=${(mergedSettings.customSassPaths || []).length}`
+    );
 
     const npmInstall = this.findInNodeModules(mergedSettings);
     if (npmInstall) {
+      this.logger.info(`[detect] USWDS install found at ${npmInstall.path}`);
       let userSassEntry: string | null = null;
 
       if (mergedSettings.entryPoint) {
         const resolvedEntry = this.resolveEntryPath(mergedSettings.entryPoint);
+        this.logger.info(
+          `[detect] configured entryPoint=${mergedSettings.entryPoint} resolved=${resolvedEntry || '(null)'} exists=${
+            resolvedEntry ? fs.existsSync(resolvedEntry) : false
+          }`
+        );
         if (resolvedEntry && fs.existsSync(resolvedEntry)) {
           userSassEntry = resolvedEntry;
         }
@@ -51,12 +79,16 @@ export class USWDSProjectDetector {
       }
 
       if (userSassEntry) {
+        this.logger.info(`[detect] userSassEntry=${userSassEntry}`);
         npmInstall.userSassEntry = userSassEntry;
+      } else {
+        this.logger.warn(`[detect] no userSassEntry found under ${this.workspacePath}`);
       }
 
       return npmInstall;
     }
 
+    this.logger.warn(`[detect] no USWDS install found under ${this.workspacePath}`);
     return null;
   }
 
@@ -97,52 +129,80 @@ export class USWDSProjectDetector {
 
   private findInNodeModules(settings: UserSettings): USWDSInfo | null {
     const customPath = settings.customPath ? this.resolveEntryPath(settings.customPath) : null;
-    if (customPath && this.isValidUSWDSInstall(customPath)) {
-      return this.getUSWDSInfo(customPath);
-    }
-
-    const possiblePaths = [
-      path.join(this.workspacePath, 'node_modules', 'uswds'),
-      path.join(this.workspacePath, 'node_modules', '@uswds', 'uswds'),
-      path.join(this.workspacePath, 'node_modules', '.pnpm', 'uswds@*'),
-      path.join(this.workspacePath, 'src', 'node_modules', 'uswds')
-    ];
-
-    for (const possiblePath of possiblePaths) {
-      if (possiblePath.includes('*')) {
-        const dir = path.dirname(possiblePath);
-        if (fs.existsSync(dir)) {
-          const matches = fs.readdirSync(dir).filter(f => f.startsWith('uswds@'));
-          if (matches.length > 0) {
-            const fullPath = path.join(dir, matches[0], 'node_modules', 'uswds');
-            if (this.isValidUSWDSInstall(fullPath)) {
-              return this.getUSWDSInfo(fullPath);
-            }
-          }
-        }
-      } else if (this.isValidUSWDSInstall(possiblePath)) {
-        return this.getUSWDSInfo(possiblePath);
+    if (customPath) {
+      this.logger.info(`[findInNodeModules] trying customPath=${customPath} valid=${this.isValidUSWDSInstall(customPath)}`);
+      if (this.isValidUSWDSInstall(customPath)) {
+        return this.getUSWDSInfo(customPath);
       }
     }
 
-    // Monorepo fallback: search for any nested node_modules
-    const packagePaths = globSync('**/node_modules/uswds/package.json', {
-      cwd: this.workspacePath,
-      nodir: true,
-      ignore: ['**/node_modules/**/node_modules/**']
-    });
-    const scopedPackagePaths = globSync('**/node_modules/@uswds/uswds/package.json', {
-      cwd: this.workspacePath,
-      nodir: true,
-      ignore: ['**/node_modules/**/node_modules/**']
-    });
+    // Always prefer the modern scoped @uswds/uswds (3.x) over the legacy
+    // unscoped `uswds` (2.x) package, which may be present as a transitive dep.
+    const scoped = this.findCandidate(true);
+    if (scoped) return scoped;
 
-    for (const pkgPath of [...packagePaths, ...scopedPackagePaths]) {
+    const legacy = this.findCandidate(false);
+    if (legacy) return legacy;
+
+    return null;
+  }
+
+  /** Search for a USWDS install. Scoped = @uswds/uswds (3.x), else legacy `uswds` (2.x). */
+  private findCandidate(scoped: boolean): USWDSInfo | null {
+    const pkgSubPath = scoped ? path.join('@uswds', 'uswds') : 'uswds';
+    const pnpmPrefix = scoped ? '@uswds+uswds@' : 'uswds@';
+    const label = scoped ? 'scoped' : 'legacy';
+
+    // 1. Direct: workspaceRoot/node_modules/<pkg>
+    const direct = path.join(this.workspacePath, 'node_modules', pkgSubPath);
+    const directValid = this.isValidUSWDSInstall(direct);
+    this.logger.info(`[findInNodeModules] ${label} candidate=${direct} valid=${directValid}`);
+    if (directValid) return this.getUSWDSInfo(direct);
+
+    // 2. pnpm store: workspaceRoot/node_modules/.pnpm/<pkgPnpmName>@*/node_modules/<pkg>
+    const pnpmDir = path.join(this.workspacePath, 'node_modules', '.pnpm');
+    if (fs.existsSync(pnpmDir)) {
+      try {
+        const matches = fs
+          .readdirSync(pnpmDir)
+          .filter(f => f.startsWith(pnpmPrefix))
+          .sort()
+          .reverse(); // highest version first
+        for (const match of matches) {
+          const fullPath = path.join(pnpmDir, match, 'node_modules', pkgSubPath);
+          const valid = this.isValidUSWDSInstall(fullPath);
+          this.logger.info(`[findInNodeModules] ${label} pnpm candidate=${fullPath} valid=${valid}`);
+          if (valid) return this.getUSWDSInfo(fullPath);
+        }
+      } catch {
+        // skip
+      }
+    }
+
+    // 3. Workspace-local: scan all node_modules under workspaceRoot.
+    const globPattern = scoped
+      ? '**/node_modules/@uswds/uswds/package.json'
+      : '**/node_modules/uswds/package.json';
+    const pkgPaths = globSync(globPattern, {
+      cwd: this.workspacePath,
+      nodir: true,
+      ignore: ['**/node_modules/**/node_modules/**', '**/.pnpm/**']
+    });
+    this.logger.info(`[findInNodeModules] ${label} monorepo glob hits: ${pkgPaths.length}`);
+    for (const pkgPath of pkgPaths) {
       const fullPath = path.join(this.workspacePath, pkgPath);
       const installPath = path.dirname(fullPath);
-      if (this.isValidUSWDSInstall(installPath)) {
-        return this.getUSWDSInfo(installPath);
-      }
+      const valid = this.isValidUSWDSInstall(installPath);
+      this.logger.info(`[findInNodeModules] ${label} monorepo candidate=${installPath} valid=${valid}`);
+      if (valid) return this.getUSWDSInfo(installPath);
+    }
+
+    // 4. Legacy-only fallback: src/node_modules/uswds
+    if (!scoped) {
+      const srcFallback = path.join(this.workspacePath, 'src', 'node_modules', 'uswds');
+      const valid = this.isValidUSWDSInstall(srcFallback);
+      this.logger.info(`[findInNodeModules] legacy src fallback=${srcFallback} valid=${valid}`);
+      if (valid) return this.getUSWDSInfo(srcFallback);
     }
 
     return null;
@@ -205,22 +265,51 @@ export class USWDSProjectDetector {
     // Use glob to find all scss/sass files, respecting monorepo depth
     const sassFiles = globSync('**/*.{scss,sass}', {
       cwd: this.workspacePath,
-      ignore: ['**/node_modules/**', '**/dist/**', '**/build/**', '**/.git/**', '**/coverage/**', '**/out/**'],
+      ignore: [
+        '**/node_modules/**',
+        '**/dist/**',
+        '**/build/**',
+        '**/.git/**',
+        '**/coverage/**',
+        '**/out/**',
+        '**/storybook-static/**',
+        '**/.storybook/**'
+      ],
       nodir: true
     });
+
+    this.logger.info(
+      `[findUserSassEntry] scanning ${sassFiles.length} scss/sass files under ${this.workspacePath}`
+    );
+    if (sassFiles.length === 0) {
+      this.logger.warn(
+        `[findUserSassEntry] no scss/sass files found - is workspacePath correct?`
+      );
+    } else if (sassFiles.length <= 20) {
+      this.logger.info(`[findUserSassEntry] files: ${sassFiles.join(', ')}`);
+    } else {
+      this.logger.info(
+        `[findUserSassEntry] first 20 files: ${sassFiles.slice(0, 20).join(', ')}`
+      );
+    }
 
     for (const relPath of sassFiles) {
       const fullPath = path.join(this.workspacePath, relPath);
       try {
         const content = fs.readFileSync(fullPath, 'utf-8');
         if (importPatterns.some(pattern => pattern.test(content))) {
+          this.logger.info(`[findUserSassEntry] matched import in ${relPath}`);
           return fullPath;
         }
-      } catch {
+      } catch (err) {
+        this.logger.warn(`[findUserSassEntry] failed to read ${relPath}: ${String(err)}`);
         continue;
       }
     }
 
+    this.logger.warn(
+      `[findUserSassEntry] none of ${sassFiles.length} files matched USWDS import patterns`
+    );
     return null;
   }
 

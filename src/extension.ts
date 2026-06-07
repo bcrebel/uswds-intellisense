@@ -68,7 +68,9 @@ export function activate(context: vscode.ExtensionContext) {
       { scheme: 'file', language: 'javascriptreact' },
       { scheme: 'file', language: 'typescriptreact' }
     ],
-    initializationOptions: getClientSettings(workspaceFolder)
+    initializationOptions: getClientSettings(workspaceFolder),
+    outputChannel: output,
+    traceOutputChannel: output
   };
 
   client = new LanguageClient(

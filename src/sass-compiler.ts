@@ -14,33 +14,68 @@ export interface SassCompilerContext {
   includePaths: string[];
   entryDir: string;
   srcRoot: string;
-  nodeModulesPath: string;
+  nodeModulesPaths: string[];
   uswdsPath: string;
 }
 
 export function buildCompilerContext(options: SassCompilerOptions): SassCompilerContext {
   const entryDir = path.dirname(options.entryPoint);
   const srcRoot = findSrcRoot(options.entryPoint) || entryDir;
-  const nodeModulesPath = options.workspaceRoot
-    ? path.join(options.workspaceRoot, 'node_modules')
-    : '';
+  const nodeModulesPaths = collectNodeModulesPaths(entryDir, options.workspaceRoot);
 
   const includePaths = [
     entryDir,
     srcRoot,
     options.workspaceRoot || '',
-    nodeModulesPath,
+    ...nodeModulesPaths,
     path.dirname(options.uswdsPath),
     ...(options.includePaths || [])
   ].filter(Boolean);
 
-  // Pre-scan node_modules for all packages with scss/sass directories
-  if (nodeModulesPath && fs.existsSync(nodeModulesPath)) {
-    const scannedPaths = scanNodeModulesForScssPaths(nodeModulesPath);
-    includePaths.push(...scannedPaths);
+  // Pre-scan every node_modules in the entry's ancestor chain
+  for (const nm of nodeModulesPaths) {
+    if (fs.existsSync(nm)) {
+      includePaths.push(...scanNodeModulesForScssPaths(nm));
+    }
   }
 
-  return { includePaths, entryDir, srcRoot, nodeModulesPath, uswdsPath: options.uswdsPath };
+  return { includePaths, entryDir, srcRoot, nodeModulesPaths, uswdsPath: options.uswdsPath };
+}
+
+/**
+ * Walk from `entryDir` up to (and including) `workspaceRoot`, collecting every
+ * `node_modules` directory along the way. Returns nearest-first so workspace-local
+ * packages win over hoisted root packages.
+ */
+export function collectNodeModulesPaths(
+  entryDir: string,
+  workspaceRoot?: string | null
+): string[] {
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  const root = workspaceRoot ? path.resolve(workspaceRoot) : null;
+
+  let current = path.resolve(entryDir);
+  // Hard ceiling to avoid runaway loops when workspaceRoot isn't an ancestor
+  for (let i = 0; i < 20; i++) {
+    const candidate = path.join(current, 'node_modules');
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      paths.push(candidate);
+    }
+    if (root && current === root) break;
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+    if (!root && paths.length >= 6) break;
+  }
+
+  if (root) {
+    const rootNm = path.join(root, 'node_modules');
+    if (!seen.has(rootNm)) paths.push(rootNm);
+  }
+
+  return paths;
 }
 
 export function makeSassOptions(
@@ -57,10 +92,10 @@ export function makeSassOptions(
           // Handle ~ prefix (webpack/node-sass convention for node_modules)
           if (url.startsWith('~')) {
             const packagePath = url.slice(1);
-            if (ctx.nodeModulesPath) {
-              const resolved = resolveSassFile(path.join(ctx.nodeModulesPath, packagePath));
+            for (const nm of ctx.nodeModulesPaths) {
+              const resolved = resolveSassFile(path.join(nm, packagePath));
               if (resolved) return pathToFileURL(resolved);
-              const result = resolvePackageImport(packagePath, ctx.nodeModulesPath);
+              const result = resolvePackageImport(packagePath, nm);
               if (result) return pathToFileURL(result);
             }
             return null;
@@ -69,22 +104,32 @@ export function makeSassOptions(
           // Handle @/ alias
           if (url.startsWith('@/')) {
             const relativePath = url.slice(2);
-            const resolved =
-              resolveSassFile(path.join(ctx.srcRoot, relativePath)) ||
-              (ctx.nodeModulesPath
-                ? resolveSassFile(path.join(path.dirname(ctx.nodeModulesPath), relativePath))
-                : null);
-            return resolved ? pathToFileURL(resolved) : null;
+            const resolved = resolveSassFile(path.join(ctx.srcRoot, relativePath));
+            if (resolved) return pathToFileURL(resolved);
+            for (const nm of ctx.nodeModulesPaths) {
+              const fallback = resolveSassFile(path.join(path.dirname(nm), relativePath));
+              if (fallback) return pathToFileURL(fallback);
+            }
+            return null;
           }
 
           // Handle USWDS internal imports (uswds-core, uswds-utilities, etc.)
           if (!url.startsWith('.') && !url.startsWith('/')) {
-            const uswdsPkgPath = path.join(ctx.uswdsPath, 'packages');
-            const resolved = resolveSassFile(path.join(uswdsPkgPath, url));
-            if (resolved) return pathToFileURL(resolved);
+            const uswdsSassRoots = [
+              path.join(ctx.uswdsPath, 'packages'),
+              path.join(ctx.uswdsPath, 'src', 'stylesheets', 'packages'),
+              path.join(ctx.uswdsPath, 'dist', 'scss', 'packages'),
+              path.join(ctx.uswdsPath, 'src', 'stylesheets'),
+              path.join(ctx.uswdsPath, 'dist', 'scss')
+            ];
 
-            if (ctx.nodeModulesPath) {
-              const result = resolvePackageImport(url, ctx.nodeModulesPath);
+            for (const sassRoot of uswdsSassRoots) {
+              const resolved = resolveSassFile(path.join(sassRoot, url));
+              if (resolved) return pathToFileURL(resolved);
+            }
+
+            for (const nm of ctx.nodeModulesPaths) {
+              const result = resolvePackageImport(url, nm);
               if (result) return pathToFileURL(result);
             }
           }
@@ -172,26 +217,54 @@ export function findSrcRoot(entryPath: string): string | null {
 }
 
 export function resolveSassFile(basePath: string): string | null {
-  const candidates = [
+  const dir = path.dirname(basePath);
+  const base = path.basename(basePath);
+
+  // File candidates: only accept if it's an actual file (not a directory).
+  const fileCandidates = [
     basePath,
     `${basePath}.scss`,
     `${basePath}.sass`,
-    `${basePath}.css`
-  ];
-
-  const dir = path.dirname(basePath);
-  const base = path.basename(basePath);
-  const partials = [
+    `${basePath}.css`,
     path.join(dir, `_${base}.scss`),
     path.join(dir, `_${base}.sass`),
     path.join(dir, `_${base}.css`)
   ];
 
-  for (const candidate of [...candidates, ...partials]) {
-    if (fs.existsSync(candidate)) return candidate;
+  for (const candidate of fileCandidates) {
+    if (isFile(candidate)) return candidate;
+  }
+
+  // Directory candidate: Sass resolves bare directory imports via _index/index.
+  if (isDirectory(basePath)) {
+    const indexCandidates = [
+      path.join(basePath, '_index.scss'),
+      path.join(basePath, '_index.sass'),
+      path.join(basePath, 'index.scss'),
+      path.join(basePath, 'index.sass')
+    ];
+    for (const candidate of indexCandidates) {
+      if (isFile(candidate)) return candidate;
+    }
   }
 
   return null;
+}
+
+function isFile(p: string): boolean {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isDirectory(p: string): boolean {
+  try {
+    return fs.statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 export function resolvePackageImport(url: string, nodeModulesPath: string): string | null {
@@ -227,13 +300,27 @@ export function scanNodeModulesForScssPaths(nodeModulesPath: string): string[] {
   const scssPaths: string[] = [];
   const sassDirectories = ['scss', 'sass', 'styles'];
 
+  // `entry.isDirectory()` returns false for symlinks. In pnpm / Nx / npm workspaces,
+  // most packages under `node_modules/` (and inside scoped folders) are symlinks
+  // into the pnpm store or the workspace tree, so we must follow them.
+  const isDirOrSymlinkedDir = (parent: string, entry: fs.Dirent): boolean => {
+    if (entry.isDirectory()) return true;
+    if (!entry.isSymbolicLink()) return false;
+    try {
+      return fs.statSync(path.join(parent, entry.name)).isDirectory();
+    } catch {
+      return false;
+    }
+  };
+
   const addScssPathsRecursively = (dir: string, depth: number) => {
     if (depth > 3) return;
     scssPaths.push(dir);
     try {
       const entries = fs.readdirSync(dir, { withFileTypes: true });
       for (const entry of entries) {
-        if (entry.isDirectory() && !entry.name.startsWith('_') && !entry.name.startsWith('.')) {
+        if (entry.name.startsWith('_') || entry.name.startsWith('.')) continue;
+        if (isDirOrSymlinkedDir(dir, entry)) {
           addScssPathsRecursively(path.join(dir, entry.name), depth + 1);
         }
       }
@@ -245,13 +332,14 @@ export function scanNodeModulesForScssPaths(nodeModulesPath: string): string[] {
   try {
     const entries = fs.readdirSync(nodeModulesPath, { withFileTypes: true });
     for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
+      if (!isDirOrSymlinkedDir(nodeModulesPath, entry)) continue;
+      if (entry.name.startsWith('.')) continue;
       if (entry.name.startsWith('@')) {
         const scopeDir = path.join(nodeModulesPath, entry.name);
         try {
           const scopedPackages = fs.readdirSync(scopeDir, { withFileTypes: true });
           for (const pkg of scopedPackages) {
-            if (!pkg.isDirectory()) continue;
+            if (!isDirOrSymlinkedDir(scopeDir, pkg)) continue;
             const pkgDir = path.join(scopeDir, pkg.name);
             for (const sassDir of sassDirectories) {
               const scssPath = path.join(pkgDir, sassDir);
