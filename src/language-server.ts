@@ -255,35 +255,41 @@ connection.onCompletion((params: TextDocumentPositionParams): CompletionItem[] =
 
   if (isClassAttributeContext(line)) {
     const prefix = getClassPrefix(line);
+    const replaceRange = getReplaceRange(params.position, prefix.length);
     return classKeys
       .filter(name => name.startsWith(prefix))
       .slice(0, 200)
       .map(name => {
         const info = classCache.get(name);
+        const textEdit = { range: replaceRange, newText: name };
         if (info?.color) {
           return {
             label: name,
             kind: CompletionItemKind.Color,
             detail: info.css,
-            documentation: info.color
+            documentation: info.color,
+            textEdit
           };
         }
         return {
           label: name,
           kind: CompletionItemKind.Constant,
-          detail: info?.css
+          detail: info?.css,
+          textEdit
         };
       });
   }
 
   if (isMixinIncludeContext(line)) {
     const prefix = getMixinPrefix(line);
+    const replaceRange = getReplaceRange(params.position, prefix.length);
     return mixinKeys
       .filter(name => name.startsWith(prefix))
       .map(name => ({
         label: name,
         kind: CompletionItemKind.Function,
-        detail: formatMixinSignature(mixinCache.get(name))
+        detail: formatMixinSignature(mixinCache.get(name)),
+        textEdit: { range: replaceRange, newText: name }
       }));
   }
 
@@ -440,6 +446,17 @@ function getClassPrefix(text: string): string {
   const value = match[2];
   const parts = value.split(/\s+/);
   return parts[parts.length - 1] || '';
+}
+
+/** Range covering the partial token already typed, so completion replaces it instead of appending. */
+function getReplaceRange(
+  position: { line: number; character: number },
+  prefixLength: number
+): { start: { line: number; character: number }; end: { line: number; character: number } } {
+  return {
+    start: { line: position.line, character: position.character - prefixLength },
+    end: { line: position.line, character: position.character }
+  };
 }
 
 function isMixinIncludeContext(text: string): boolean {
